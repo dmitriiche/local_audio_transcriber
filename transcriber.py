@@ -6,6 +6,7 @@ Supports two model formats:
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import threading
@@ -13,6 +14,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+import app_logger as applog
 
 # Disable HuggingFace Hub SSL verification so downloads work in environments
 # where a corporate proxy intercepts TLS with a self-signed certificate.
@@ -141,12 +144,16 @@ def download_model(
         monitor.start()
 
     try:
+        applog.info("Downloading model '%s' into %s", model_size, MODELS_DIR)
         WhisperModel(
             model_size,
             device="cpu",
             compute_type="int8",
             download_root=str(MODELS_DIR),
         )
+    except Exception:
+        applog.exception("Failed to download model '%s'", model_size)
+        raise
     finally:
         stop_event.set()
 
@@ -197,6 +204,10 @@ def transcribe(
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
     fmt = model_format(model_size)
+    applog.info(
+        "Transcribe start: audio=%s model=%s format=%s language=%s",
+        audio_path, model_size, fmt or "ct2-download", language,
+    )
     if fmt == "ggml":
         return _transcribe_ggml(
             audio_path, model_size,
@@ -220,31 +231,58 @@ def _transcribe_ct2(
     from faster_whisper import WhisperModel  # noqa: PLC0415
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    model_path = _ct2_model_path(model_size)
+    _log_runtime_backend()
     _status(on_status, f"Loading model '{model_size}' (CTranslate2)…")
-    model = WhisperModel(
-        model_size,
-        device="auto",
-        compute_type="default",
-        download_root=str(MODELS_DIR),
+    applog.info(
+        "Loading CTranslate2 model '%s' from %s (device=auto, compute_type=default)",
+        model_size, model_path,
+    )
+    try:
+        model = WhisperModel(
+            model_size,
+            device="auto",
+            compute_type="default",
+            download_root=str(MODELS_DIR),
+        )
+    except Exception:
+        applog.exception("Failed to load CTranslate2 model '%s'", model_size)
+        raise
+    ct2 = getattr(model, "model", None)
+    applog.info(
+        "CTranslate2 model loaded: device=%s compute_type=%s",
+        getattr(ct2, "device", "unknown"),
+        getattr(ct2, "compute_type", "unknown"),
     )
     _status(on_status, f"Transcribing '{audio_path.name}'…")
 
     # vad_filter=True makes faster-whisper process each speech region
     # independently and yield segments continuously instead of in 30-second
     # batches, which is what drives the live preview in the UI.
-    raw_segments, _ = model.transcribe(
-        str(audio_path),
-        language=language,
-        task="transcribe",
-        beam_size=5,
-        vad_filter=True,
-    )
-    result: list[Segment] = []
-    for raw in raw_segments:
-        seg = Segment(start=raw.start, end=raw.end, text=raw.text)
-        result.append(seg)
-        if on_segment:
-            on_segment(seg)
+    try:
+        raw_segments, tr_info = model.transcribe(
+            str(audio_path),
+            language=language,
+            task="transcribe",
+            beam_size=5,
+            vad_filter=True,
+        )
+        applog.info(
+            "CTranslate2 transcribe() started: language=%s duration=%s",
+            getattr(tr_info, "language", "unknown"),
+            getattr(tr_info, "duration", "unknown"),
+        )
+        result: list[Segment] = []
+        for raw in raw_segments:
+            seg = Segment(start=raw.start, end=raw.end, text=raw.text)
+            result.append(seg)
+            if on_segment:
+                on_segment(seg)
+    except Exception:
+        applog.exception("CTranslate2 transcription failed for '%s'", audio_path.name)
+        raise
+
+    applog.info("Transcription complete: %s segments", len(result))
 
     _status(on_status, "Transcription complete.")
     return result
@@ -273,21 +311,31 @@ def _transcribe_ggml(
         )
 
     _status(on_status, f"Loading GGML model '{ggml_file.name}'…")
+    applog.info("Loading GGML model from %s", ggml_file)
 
     # print_realtime/print_progress write to C stdout — disable both so
     # all output goes through our Python on_segment callback instead.
-    model = Model(str(ggml_file), print_realtime=False, print_progress=False)
+    try:
+        model = Model(str(ggml_file), print_realtime=False, print_progress=False)
+    except Exception:
+        applog.exception("Failed to load GGML model '%s'", ggml_file.name)
+        raise
 
     kwargs: dict = {}
     if language:
         kwargs["language"] = language
 
     _status(on_status, f"Transcribing '{audio_path.name}' (GGML)…")
+    applog.info("Starting GGML transcription of '%s'", audio_path.name)
 
     # model.transcribe() is synchronous — it returns the complete list only
     # after all audio is processed. on_segment fires for each item afterward.
     # (new_segment_callback from C threads causes GIL violations / segfaults)
-    raw_segments = model.transcribe(str(audio_path), **kwargs)
+    try:
+        raw_segments = model.transcribe(str(audio_path), **kwargs)
+    except Exception:
+        applog.exception("GGML transcription failed for '%s'", audio_path.name)
+        raise
 
     result: list[Segment] = []
     for raw in raw_segments:
@@ -296,11 +344,36 @@ def _transcribe_ggml(
         if on_segment:
             on_segment(seg)
 
+    applog.info("GGML transcription complete: %s segments", len(result))
     _status(on_status, "Transcription complete.")
     return result
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
+
+def _log_runtime_backend() -> None:
+    """Record CUDA / CTranslate2 details now that the libraries are in use."""
+    try:
+        import ctranslate2  # noqa: PLC0415
+
+        try:
+            ctranslate2.set_log_level(logging.INFO)
+        except Exception:  # noqa: BLE001
+            pass
+        applog.info("ctranslate2=%s", getattr(ctranslate2, "__version__", "unknown"))
+        try:
+            applog.info("ctranslate2.cuda_device_count=%s", ctranslate2.get_cuda_device_count())
+        except Exception as exc:  # noqa: BLE001
+            applog.warning("ctranslate2.cuda_device_count failed: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        applog.warning("ctranslate2 unavailable: %s", exc)
+    try:
+        import faster_whisper  # noqa: PLC0415
+
+        applog.info("faster_whisper=%s", getattr(faster_whisper, "__version__", "unknown"))
+    except Exception as exc:  # noqa: BLE001
+        applog.warning("faster_whisper unavailable: %s", exc)
+
 
 def _require_faster_whisper() -> None:
     try:

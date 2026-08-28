@@ -7,6 +7,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import app_logger as applog
 import transcriber as _svc
 from io_utils import write_transcript
 
@@ -78,9 +79,11 @@ class App(tk.Tk):
         self._seg_queue: queue.SimpleQueue = queue.SimpleQueue()
 
         self._build_styles()
+        self._build_menu()
         self._build_ui()
         self._refresh_model_list()
         self._poll_seg_queue()  # start polling loop
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.update_idletasks()
         w, h = self.winfo_width(), self.winfo_height()
@@ -139,6 +142,38 @@ class App(tk.Tk):
         s.configure("Horizontal.TProgressbar",
                     troughcolor=SURFACE, background=ACCENT, bordercolor=SURFACE)
         s.configure("TSeparator", background=BORDER)
+
+    # ── Menu ──────────────────────────────────────────────────────────────────
+
+    def _build_menu(self) -> None:
+        self._save_logs_var = tk.BooleanVar(value=False)
+        menubar = tk.Menu(self)
+        logs_menu = tk.Menu(menubar, tearoff=False)
+        logs_menu.add_checkbutton(
+            label="Save logs",
+            variable=self._save_logs_var,
+            command=self._on_save_logs_toggled,
+        )
+        menubar.add_cascade(label="Logs", menu=logs_menu)
+        self.config(menu=menubar)
+
+    def _on_save_logs_toggled(self) -> None:
+        enabled = bool(self._save_logs_var.get())
+        try:
+            path = applog.set_enabled(enabled)
+        except Exception as exc:  # noqa: BLE001
+            self._save_logs_var.set(False)
+            messagebox.showerror("Logging error", str(exc))
+            return
+        if enabled and path is not None:
+            self._set_status(f"Log saving on: {path}", SUCCESS)
+        else:
+            self._set_status("Log saving off.", DIM)
+
+    def _on_close(self) -> None:
+        if applog.is_enabled():
+            applog.set_enabled(False)
+        self.destroy()
 
     # ── UI ────────────────────────────────────────────────────────────────────
 
@@ -383,6 +418,7 @@ class App(tk.Tk):
             self.after(0, self._refresh_model_list)
             self.after(0, self._on_dl_model_selected)
         except Exception as exc:  # noqa: BLE001
+            applog.exception("Download error")
             self.after(0, self._set_status, f"Download error: {exc}", ERROR)
         finally:
             self.after(0, self._set_busy, False)
@@ -443,6 +479,7 @@ class App(tk.Tk):
             import traceback
             err = traceback.format_exc()
             print(err, flush=True)          # visible if run from terminal
+            applog.exception("Transcription error")
             self.after(0, self._set_status, f"Error: {exc}", ERROR)
         finally:
             self.after(0, self._set_busy, False)
