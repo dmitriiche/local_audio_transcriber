@@ -8,8 +8,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import app_logger as applog
-import transcriber as _svc
-from io_utils import write_transcript
+import gpu_support
+
+# Must happen before CTranslate2 is imported so it can find cuBLAS / cuDNN.
+gpu_support.register_dll_directories()
+
+import transcriber as _svc  # noqa: E402
+from io_utils import write_transcript  # noqa: E402
 
 # ── Language options ──────────────────────────────────────────────────────────
 LANGUAGES: dict[str, str | None] = {
@@ -74,15 +79,18 @@ class App(tk.Tk):
         self.configure(bg=BG)
 
         self._busy = False
-        # Thread-safe queue: background thread puts Segment objects here;
-        # main thread polls it every 80 ms and appends them to the preview.
+        self._gpu_status: gpu_support.GpuStatus | None = None
+        # Thread-safe queues: background threads put Segment objects and UI
+        # callables here; the main thread polls both every 80 ms.
         self._seg_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
 
         self._build_styles()
         self._build_menu()
         self._build_ui()
         self._refresh_model_list()
         self._poll_seg_queue()  # start polling loop
+        self._check_gpu()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.update_idletasks()
@@ -108,6 +116,8 @@ class App(tk.Tk):
         s.configure("Head.TLabel", background=BG,    foreground=TEXT,    font=("Segoe UI", 14, "bold"))
         s.configure("Sect.TLabel", background=BG,    foreground=DIM,     font=("Segoe UI", 9, "bold"))
         s.configure("Badge.TLabel",background=BG,    foreground=SUCCESS, font=("Segoe UI", 9, "bold"))
+        s.configure("Warn.TLabel", background=BG,    foreground=WARN,    font=("Segoe UI", 9, "bold"))
+        s.configure("Err.TLabel",  background=BG,    foreground=ERROR,   font=("Segoe UI", 9, "bold"))
         s.configure("Dim2.TLabel", background=BG,    foreground=DIM,     font=("Segoe UI", 9))
         s.configure("Status.TLabel",background=SURFACE,foreground=DIM,
                     font=("Segoe UI", 9), anchor="w")
@@ -147,7 +157,24 @@ class App(tk.Tk):
 
     def _build_menu(self) -> None:
         self._save_logs_var = tk.BooleanVar(value=False)
+        self._device_var = tk.StringVar(value=gpu_support.DEVICE_AUTO)
         menubar = tk.Menu(self)
+
+        compute_menu = tk.Menu(menubar, tearoff=False)
+        for value in (gpu_support.DEVICE_AUTO, gpu_support.DEVICE_GPU, gpu_support.DEVICE_CPU):
+            compute_menu.add_radiobutton(
+                label=gpu_support.DEVICE_LABELS[value],
+                value=value,
+                variable=self._device_var,
+                command=self._on_device_selected,
+            )
+        compute_menu.add_separator()
+        compute_menu.add_command(
+            label="Check CUDA libraries…",
+            command=lambda: self._check_gpu(show_dialog=True),
+        )
+        menubar.add_cascade(label="Compute", menu=compute_menu)
+
         logs_menu = tk.Menu(menubar, tearoff=False)
         logs_menu.add_checkbutton(
             label="Save logs",
@@ -156,6 +183,114 @@ class App(tk.Tk):
         )
         menubar.add_cascade(label="Logs", menu=logs_menu)
         self.config(menu=menubar)
+
+    def _on_device_selected(self) -> None:
+        choice = self._device_var.get()
+        applog.info("Compute device preference set to '%s'", choice)
+        if choice == gpu_support.DEVICE_CPU:
+            self._gpu_status_var.set("GPU: disabled (CPU selected)")
+            self._gpu_badge.configure(style="Dim2.TLabel")
+            self._set_status("Compute device: CPU.", DIM)
+            return
+        self._set_status(f"Compute device: {gpu_support.DEVICE_LABELS[choice]}.", DIM)
+        self._check_gpu(refresh=True)
+
+    # ── GPU status ────────────────────────────────────────────────────────────
+
+    def _check_gpu(self, *, refresh: bool = False, show_dialog: bool = False) -> None:
+        """Probe CUDA in the background; importing CTranslate2 takes a moment."""
+        self._gpu_status_var.set("GPU: checking…")
+        self._gpu_badge.configure(style="Dim2.TLabel")
+        threading.Thread(
+            target=self._run_gpu_check,
+            args=(refresh, show_dialog),
+            daemon=True,
+        ).start()
+
+    def _run_gpu_check(self, refresh: bool, show_dialog: bool) -> None:
+        try:
+            status = gpu_support.probe(refresh=refresh)
+        except Exception as exc:  # noqa: BLE001
+            applog.exception("GPU check failed")
+            error = str(exc)
+            self._ui_queue.put(
+                lambda: self._apply_gpu_status(None, show_dialog, error)
+            )
+            return
+        self._ui_queue.put(
+            lambda: self._apply_gpu_status(status, show_dialog, None)
+        )
+
+    def _apply_gpu_status(
+        self,
+        status: gpu_support.GpuStatus | None,
+        show_dialog: bool,
+        error: str | None,
+    ) -> None:
+        if status is None:
+            self._gpu_status_var.set("GPU: check failed")
+            self._gpu_badge.configure(style="Err.TLabel")
+            if show_dialog:
+                messagebox.showerror("CUDA check", error or "Unknown error")
+            return
+
+        self._gpu_status = status
+        self._gpu_status_var.set(status.short_text())
+        if status.cuda_usable:
+            self._gpu_badge.configure(style="Badge.TLabel")
+        elif status.cuda_device_count > 0:
+            self._gpu_badge.configure(style="Warn.TLabel")
+        else:
+            self._gpu_badge.configure(style="Dim2.TLabel")
+
+        if show_dialog:
+            self._show_gpu_dialog(status)
+
+    def _show_gpu_dialog(self, status: gpu_support.GpuStatus) -> None:
+        win = tk.Toplevel(self)
+        win.title("CUDA libraries")
+        win.configure(bg=BG)
+        win.transient(self)
+
+        frame = ttk.Frame(win, padding=16)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+
+        ttk.Label(frame, text=status.short_text(), style="Head.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 10))
+
+        text = tk.Text(
+            frame, width=76, height=20, wrap="word", bg=SURFACE, fg=TEXT,
+            font=("Consolas", 9), relief="flat", borderwidth=0, padx=8, pady=6,
+            insertbackground=TEXT, selectbackground=ACCENT, selectforeground="#fff",
+        )
+        text.grid(row=1, column=0, sticky="nsew")
+        text.insert("1.0", status.report())
+        text.configure(state="disabled")
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=2, column=0, sticky="e", pady=(12, 0))
+        ttk.Button(
+            buttons, text="Copy install command", style="Browse.TButton",
+            command=lambda: self._copy_to_clipboard(gpu_support.PIP_INSTALL_HINT),
+        ).grid(row=0, column=0, padx=(0, 8))
+        ttk.Button(
+            buttons, text="Re-check", style="Browse.TButton",
+            command=lambda: (win.destroy(), self._check_gpu(refresh=True, show_dialog=True)),
+        ).grid(row=0, column=1, padx=(0, 8))
+        ttk.Button(buttons, text="Close", style="Accent.TButton",
+                   command=win.destroy).grid(row=0, column=2)
+
+        win.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - win.winfo_width()) // 2
+        y = self.winfo_rooty() + 60
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+    def _copy_to_clipboard(self, value: str) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(value)
+        self._set_status("Install command copied to clipboard.", SUCCESS)
 
     def _on_save_logs_toggled(self) -> None:
         enabled = bool(self._save_logs_var.get())
@@ -186,9 +321,17 @@ class App(tk.Tk):
 
         R = 0  # row counter
 
-        # Header
-        ttk.Label(root, text="Whisper Transcriber", style="Head.TLabel").grid(
-            row=R, column=0, columnspan=3, sticky="w", pady=(0, 16))
+        # Header: title on the left, compute-device status on the right
+        header = ttk.Frame(root)
+        header.grid(row=R, column=0, columnspan=3, sticky="ew", pady=(0, 16))
+        header.columnconfigure(1, weight=1)
+        ttk.Label(header, text="Whisper Transcriber", style="Head.TLabel").grid(
+            row=0, column=0, sticky="w")
+        self._gpu_status_var = tk.StringVar(value="GPU: checking…")
+        self._gpu_badge = ttk.Label(header, textvariable=self._gpu_status_var,
+                                     style="Dim2.TLabel", cursor="hand2")
+        self._gpu_badge.grid(row=0, column=1, sticky="e")
+        self._gpu_badge.bind("<Button-1>", lambda _e: self._check_gpu(show_dialog=True))
         R += 1
 
         # ── Audio file ────────────────────────────────────────────────────────
@@ -450,12 +593,12 @@ class App(tk.Tk):
         self._set_status("Starting…", DIM)
         threading.Thread(
             target=self._run_transcription,
-            args=(audio, output, model, lang_code),
+            args=(audio, output, model, lang_code, self._device_var.get()),
             daemon=True,
         ).start()
 
     def _run_transcription(
-        self, audio: str, output: str, model: str, lang_code: str | None
+        self, audio: str, output: str, model: str, lang_code: str | None, device: str
     ) -> None:
         collected: list[_svc.Segment] = []
 
@@ -470,6 +613,7 @@ class App(tk.Tk):
             _svc.transcribe(
                 audio, model,
                 language=lang_code,
+                device_preference=device,
                 on_status=on_status,
                 on_segment=on_seg,
             )
@@ -487,11 +631,17 @@ class App(tk.Tk):
     # ── Preview helpers ───────────────────────────────────────────────────────
 
     def _poll_seg_queue(self) -> None:
-        """Drain the segment queue and update the preview — runs on main thread."""
+        """Drain the segment and UI queues — runs on the main thread."""
         try:
             while True:
                 seg = self._seg_queue.get_nowait()
                 self._append_segment(seg)
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                callback = self._ui_queue.get_nowait()
+                callback()
         except queue.Empty:
             pass
         self.after(80, self._poll_seg_queue)

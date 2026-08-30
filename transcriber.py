@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 import app_logger as applog
+import gpu_support
 
 # Disable HuggingFace Hub SSL verification so downloads work in environments
 # where a corporate proxy intercepts TLS with a self-signed certificate.
@@ -188,6 +189,7 @@ def transcribe(
     model_size: str = "medium",
     *,
     language: str | None = None,
+    device_preference: str = gpu_support.DEVICE_AUTO,
     on_status: Callable[[str], None] | None = None,
     on_segment: Callable[[Segment], None] | None = None,
 ) -> list[Segment]:
@@ -195,6 +197,8 @@ def transcribe(
 
     Parameters
     ----------
+    device_preference:
+        One of ``gpu_support.DEVICE_AUTO``, ``DEVICE_GPU`` or ``DEVICE_CPU``.
     on_segment:
         Called immediately after each segment is decoded so the UI can
         display it without waiting for the full transcription to finish.
@@ -205,8 +209,8 @@ def transcribe(
 
     fmt = model_format(model_size)
     applog.info(
-        "Transcribe start: audio=%s model=%s format=%s language=%s",
-        audio_path, model_size, fmt or "ct2-download", language,
+        "Transcribe start: audio=%s model=%s format=%s language=%s device_preference=%s",
+        audio_path, model_size, fmt or "ct2-download", language, device_preference,
     )
     if fmt == "ggml":
         return _transcribe_ggml(
@@ -215,7 +219,8 @@ def transcribe(
         )
     return _transcribe_ct2(
         audio_path, model_size,
-        language=language, on_status=on_status, on_segment=on_segment,
+        language=language, device_preference=device_preference,
+        on_status=on_status, on_segment=on_segment,
     )
 
 
@@ -224,6 +229,7 @@ def _transcribe_ct2(
     model_size: str,
     *,
     language: str | None,
+    device_preference: str = gpu_support.DEVICE_AUTO,
     on_status: Callable[[str], None] | None,
     on_segment: Callable[[Segment], None] | None,
 ) -> list[Segment]:
@@ -232,21 +238,25 @@ def _transcribe_ct2(
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     model_path = _ct2_model_path(model_size)
+    # Resolve first: this registers the CUDA DLL folders before CTranslate2 loads.
+    device, compute_type = gpu_support.resolve_device(device_preference)
     _log_runtime_backend()
-    _status(on_status, f"Loading model '{model_size}' (CTranslate2)…")
+    _status(on_status, f"Loading model '{model_size}' on {device.upper()}…")
     applog.info(
-        "Loading CTranslate2 model '%s' from %s (device=auto, compute_type=default)",
-        model_size, model_path,
+        "Loading CTranslate2 model '%s' from %s (device=%s, compute_type=%s)",
+        model_size, model_path, device, compute_type,
     )
     try:
         model = WhisperModel(
             model_size,
-            device="auto",
-            compute_type="default",
+            device=device,
+            compute_type=compute_type,
             download_root=str(MODELS_DIR),
         )
     except Exception:
-        applog.exception("Failed to load CTranslate2 model '%s'", model_size)
+        applog.exception(
+            "Failed to load CTranslate2 model '%s' on %s", model_size, device
+        )
         raise
     ct2 = getattr(model, "model", None)
     applog.info(

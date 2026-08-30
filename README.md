@@ -22,7 +22,27 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-> **Note for GPU acceleration:** If you have an NVIDIA GPU with CUDA installed, `faster-whisper` will use it automatically. For CPU-only machines, transcription still works but is slower — choose a smaller model (`tiny`, `base`, or `small`) for faster results.
+## GPU acceleration
+
+CTranslate2 (the engine behind `faster-whisper`) is built against CUDA 12 and cuDNN 9 but does not bundle those libraries. Install them into the same virtual environment:
+
+```powershell
+.\.venv\Scripts\pip install -r requirements-gpu.txt
+```
+
+The current state is always visible in the top-right corner of the main window:
+
+| Indicator | Meaning |
+|---|---|
+| `GPU: CUDA ready (float16)` | GPU will be used |
+| `GPU: CUDA libraries not registered — CPU mode` | driver present, cuBLAS/cuDNN missing |
+| `GPU: not detected — CPU mode` | no CUDA device visible |
+
+Click the indicator, or use **Compute → Check CUDA libraries…**, to see which DLLs are missing, the folders that were registered, and the exact install command. **Compute** also lets you force the device: *Auto* falls back to the CPU when the GPU is unusable, *GPU (CUDA)* reports a clear error instead of failing mid-transcription, and *CPU* skips CUDA entirely.
+
+Without these libraries the GPU is still detected and the model loads on `cuda`, but the first encoder call fails with `Library cublas64_12.dll is not found or cannot be loaded` — which is why the app now verifies the libraries up front.
+
+On CPU transcription still works but is much slower — choose a smaller model (`tiny`, `base`, or `small`).
 
 ## Running the application
 
@@ -70,12 +90,21 @@ Models are downloaded **automatically on first use** and stored in the `models/`
 
 ```
 Audio_encoding/
-├── app.py            # UI entry point (Tkinter)
-├── transcriber.py    # faster-whisper wrapper with auto-download
-├── io_utils.py       # .txt writer with HH:MM:SS.mmm timestamps
-├── requirements.txt  # Python dependencies
+├── app.py                 # UI entry point (Tkinter)
+├── transcriber.py         # faster-whisper wrapper with auto-download
+├── gpu_support.py         # CUDA library registration, checks, device selection
+├── app_logger.py          # Optional log file with 1 GB rotation
+├── io_utils.py            # .txt writer with HH:MM:SS.mmm timestamps
+├── requirements.txt       # Python dependencies
+├── requirements-gpu.txt   # CUDA 12 libraries for GPU transcription
 ├── README.md
-├── models/           # Created automatically; stores downloaded models
+├── models/                # Created automatically; stores downloaded models
 └── .vscode/
-    └── settings.json # Points VS Code / Cursor to the .venv interpreter
+    └── settings.json      # Points VS Code / Cursor to the .venv interpreter
 ```
+
+## Logging
+
+**Logs → Save logs** writes model warnings, errors and tracebacks to `whisper.log` next to the application, together with system details (Python, GPU, CUDA library state). Native CUDA messages sent to `stderr` are captured too, which matters when the app runs through `pythonw.exe` and has no console.
+
+When the file reaches 1 GB it is renamed to `whisper_YYYYMMDD_HHMMSS.log` and logging continues in a fresh `whisper.log`.

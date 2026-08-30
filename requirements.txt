@@ -2,3 +2,6 @@ faster-whisper>=1.0.3
 
 # Required only for GGML models (.bin files from whisper.cpp)
 pywhispercpp
+
+# GPU transcription additionally needs the CUDA 12 libraries listed in
+# requirements-gpu.txt (see the Compute menu → "Check CUDA libraries…").

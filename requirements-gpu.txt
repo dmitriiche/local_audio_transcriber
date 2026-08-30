@@ -1,0 +1,12 @@
+# CUDA 12 runtime libraries needed for GPU transcription.
+# CTranslate2 4.x links against CUDA 12 / cuDNN 9 but does not bundle them,
+# so without these packages the model loads on "cuda" and then fails with
+# "Library cublas64_12.dll is not found or cannot be loaded".
+#
+# Install into the same virtual environment, then restart the app:
+#   .\.venv\Scripts\pip install -r requirements-gpu.txt
+#
+# Not required for CPU-only machines (~700 MB of libraries).
+
+nvidia-cublas-cu12
+nvidia-cudnn-cu12>=9.1,<10
